@@ -55,7 +55,14 @@ mapping_result_t determine_paddr
 
 	if (misc_flags & PHYSICAL) {
 		mapping.host_pages.physaddr = vaddr;
-	} else {
+	} else if (misc_flags & HOST_ACCESS) {
+    // Direct v2p in host mode.
+		mapping.ok = cpu->translate_v2p(cpu, vaddr, &mapping.host_pages.physaddr,
+                                    (writeflag? FLAG_WRITEFLAG : 0) +
+                                    (NoExceptions? FLAG_NOEXCEPTIONS : 0)
+                                    + (misc_flags & MEMORY_USER_ACCESS)
+                                    + (mapping.cache==CACHE_INSTRUCTION? FLAG_INSTR : 0));
+  } else {
     mapping.host_pages = get_tlb_translation<TcPhyspage>(cpu, vaddr, misc_flags & FLAG_INSTR);
     mapping.offset = vaddr & offset_mask;
     if (mapping.offset + len < mapping.offset_mask) {

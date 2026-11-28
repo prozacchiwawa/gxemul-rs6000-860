@@ -158,7 +158,7 @@ KeynameToPCKeyboard pc_type_2[] = {
   { KeyNames::N5, 0, NONE, F0, 0x2e },
   { KeyNames::N6, 0, NONE, F0, 0x36 },
   { KeyNames::N7, 0, NONE, F0, 0x3d },
-  { KeyNames::N8, 0, NONE, F0, 0x4e },
+  { KeyNames::N8, 0, NONE, F0, 0x3e },
   { KeyNames::N9, 0, NONE, F0, 0x46 },
   { KeyNames::N0, 0, NONE, F0, 0x45 },
   { KeyNames::Minus, 0, NONE, F0, 0x4e },

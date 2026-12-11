@@ -87,26 +87,27 @@ static inline bool port_int_enabled(int port, int cmdbyte) {
   }
 }
 
+struct channel {
+  struct interrupt irq;
+	int		currently_asserted;
+	unsigned	key_queue[MAX_8042_QUEUELEN];
+  int   delay;
+	int		head, tail;
+};
+
 struct pckbc_data {
 	int		reg[DEV_PCKBC_LENGTH];
 
-	struct interrupt irq_keyboard;
-	struct interrupt irq_mouse;
-	int		currently_asserted[2];
 	int		type;
 	int		pc_style_flag;
 
 	int		state;
 	int		cmdbyte;
 	int		output_byte;
+  int   status_byte;
   int   last_byte;
 
-	unsigned	key_queue[2][MAX_8042_QUEUELEN];
-	int		head[2], tail[2];
-
-  int mouse_cmd;
-
-  int rst_order;
+  struct channel channels[2];
 };
 
 #define	STATE_NORMAL			0
@@ -117,32 +118,48 @@ struct pckbc_data {
 #define	STATE_LDOUTPUT			8
 #define	STATE_RDOUTPUT			9
 
+static bool data_avail(struct channel *c) {
+  return c->delay == 0 && c->head != c->tail;
+}
+
 static void interrupt_check(struct pckbc_data *d) {
   for (int port = 0; port < 2; port++) {
     if (port_enabled(port, d->cmdbyte) &&
         port_int_enabled(port, d->cmdbyte) &&
-        (d->head[port] != d->tail[port]) &&
-        !d->currently_asserted[port]) {
-      //fprintf(stderr, "[ pckbc: tick interrupt port %d ]\n", port);
-      if (port == 0) {
-        INTERRUPT_ASSERT(d->irq_keyboard);
-      } else {
-        INTERRUPT_ASSERT(d->irq_mouse);
+        data_avail(&d->channels[port])) {
+      if (!d->channels[port].currently_asserted) {
+        //fprintf(stderr, "[ pckbc: tick interrupt port %d ]\n", port);
+        INTERRUPT_ASSERT(d->channels[port].irq);
+        d->channels[port].currently_asserted = true;
       }
-      d->currently_asserted[port] = true;
     }
   }
+
+  d->status_byte &= ~(KBS_DIB | 0x20);
+  d->output_byte &= ~0x30;
+  
+  if (data_avail(&d->channels[0]) ||
+      d->state == STATE_RDCMDBYTE ||
+      d->state == STATE_RDOUTPUT) {
+    d->output_byte = (d->output_byte & ~0x30) | 0x10;
+    d->status_byte |= KBS_DIB;
+  } else if (data_avail(&d->channels[1])) {
+    d->output_byte = (d->output_byte & ~0x30) | 0x30;
+    d->status_byte |= KBS_DIB | 0x20;
+  }
+
 }
 
 void pckbc_add_code(struct cpu *cpu, struct pckbc_data *d, uint8_t code, int port) {
   /*  Add at the head, read at the tail:  */
-  d->head[port] = (d->head[port]+1) % MAX_8042_QUEUELEN;
-  if (d->head[port] == d->tail[port]) {
+  d->channels[port].head = (d->channels[port].head+1) % MAX_8042_QUEUELEN;
+  if (!data_avail(&d->channels[port])) {
     fatal("[ pckbc: queue overrun, port %i! ]\n", port);
   }
 
-  d->key_queue[port][d->head[port]] = code;
-  d->output_byte = (d->output_byte & ~0x30) | (port ? 0x30 : 0x10);
+  d->channels[port].key_queue[d->channels[port].head] = code;
+  fprintf(stderr, "[ pckbc: %s output ring %d-%d ]\n", port ? "mouse" : "keyboard", d->channels[port].head, d->channels[port].tail);
+
   interrupt_check(d);
 }
 
@@ -153,23 +170,23 @@ void pckbc_add_code(struct cpu *cpu, struct pckbc_data *d, uint8_t code, int por
  */
 int pckbc_get_code(struct pckbc_data *d, int port)
 {
-	if (d->head[port] == d->tail[port])
+	if (!data_avail(&d->channels[port])) {
 		fatal("[ pckbc: queue empty, port %i! ]\n", port);
-	else
-		d->tail[port] = (d->tail[port]+1) % MAX_8042_QUEUELEN;
+    return -1;
+	}
 
-  if (d->tail[port] == d->head[port]) {
-    if (port) {
-      INTERRUPT_DEASSERT(d->irq_mouse);
-    } else {
-      INTERRUPT_DEASSERT(d->irq_keyboard);
-    }
-    d->currently_asserted[port] = false;
-  } else {
-    interrupt_check(d);
-  }
+  d->channels[port].tail = (d->channels[port].tail+1) % MAX_8042_QUEUELEN;
+  int result = d->channels[port].key_queue[d->channels[port].tail];
 
-	return d->key_queue[port][d->tail[port]];
+  d->last_byte = result;
+            
+  d->channels[port].delay = 2;
+  INTERRUPT_DEASSERT(d->channels[port].irq);
+  d->channels[port].currently_asserted = false;
+
+  interrupt_check(d);
+
+  return result;
 }
 
 static void dev_pckbc_send_command(struct cpu *cpu, struct pckbc_data *d, uint8_t cmd, int port_nr) {
@@ -187,8 +204,12 @@ static void dev_pckbc_send_command(struct cpu *cpu, struct pckbc_data *d, uint8_
 DEVICE_TICK(pckbc)
 {
 	struct pckbc_data *d = (struct pckbc_data *) extra;
+  for (int port = 0; port < 2; port++) {
+    if (d->channels[port].delay) {
+      d->channels[port].delay--;
+    }
+  }
   interrupt_check(d);
-  d->currently_asserted[0] = d->currently_asserted[1] = false;
 }
 
 
@@ -266,26 +287,26 @@ DEVICE_ACCESS(pckbc)
 				break;
 
 			default: {
-        if (d->head[0] != d->tail[0]) {
-					odata = pckbc_get_code(d, 0);
-					d->last_byte = odata;
-				} else if (d->head[1] != d->tail[1]) {
-          odata = pckbc_get_code(d, 1);
-        } else {
-					odata = d->last_byte;
-					d->last_byte |= 0x80;
-				}
-				d->state = STATE_NORMAL;
+        bool found = false;
 
+        d->state = STATE_NORMAL;
         d->output_byte &= ~0x30;
-        if (d->head[0] != d->tail[0]) {
-          d->output_byte |= 0x10;
-        } else if (d->head[1] != d->tail[1]) {
-          d->output_byte |= 0x30;
+        for (int port = 0; port < 2; port++) {
+          int result = pckbc_get_code(d, port);
+          if (result != -1) {
+            found = true;
+            odata = result;
+            break;
+          }
+        }
+
+        if (!found) {
+          odata = d->last_byte;
+          d->last_byte |= 0x80;
         }
         break;
-      }
 			}
+      }
 
 			/*  debug("[ pckbc: read from DATA: 0x%02x ]\n",
 			    (int)odata);  */
@@ -320,18 +341,8 @@ DEVICE_ACCESS(pckbc)
 		break;
 	case 1:		/*  control  */
 		if (writeflag==MEM_READ) {
-			odata = 0;
-
 			/*  "Data in buffer" bit  */
-      if ((d->head[0] != d->tail[0]) ||
-          d->state == STATE_RDCMDBYTE ||
-          d->state == STATE_RDOUTPUT) {
-        fprintf(stderr, "[ pckbc: keyboard output ring %d-%d ]\n", d->head[0], d->tail[0]);
-        odata |= KBS_DIB;
-      } else if (d->head[1] != d->tail[1]) {
-        fprintf(stderr, "[ pckbc: mouse output ring %d-%d ]\n", d->head[1], d->tail[1]);
-        odata |= KBS_DIB | 0x20;
-      }
+      odata = d->status_byte;
 
       if (odata != 0) {
         debug("[ pckbc: read from CTL status port: "
@@ -366,7 +377,7 @@ DEVICE_ACCESS(pckbc)
         pckbc_add_code(cpu, d, 0x00, 0);
 				break;
 			case 0xaa:	/*  keyboard self-test  */
-        d->head[0] = d->tail[0] = d->head[1] = d->tail[1] = 0;
+        d->channels[0].head = d->channels[0].tail = d->channels[1].head = d->channels[1].tail = 0;
 				pckbc_add_code(cpu, d, 0x55, port_nr);
 				break;
 			case 0xab:	/*  keyboard interface self-test  */
@@ -427,8 +438,9 @@ DEVICE_ACCESS(pckbc)
 			/*  TODO: What should be returned if no data
 			    is available?  */
 			odata = random() & 0xff;
-			if (d->head[port_nr] != d->tail[port_nr])
+			if (data_avail(&d->channels[port_nr])) {
 				odata = pckbc_get_code(d, port_nr);
+      }
 			debug("[ pckbc: read from port %i, PS2_RXBUF: "
 			    "0x%02x ]\n", port_nr, (int)odata);
 		} else {
@@ -452,7 +464,7 @@ DEVICE_ACCESS(pckbc)
 			/* 0x08 = transmit buffer empty  */
 			odata = port_enabled(0, d->cmdbyte) + 0x08;
 
-			if (d->head[port_nr] != d->tail[port_nr]) {
+			if (data_avail(&d->channels[port_nr])) {
 				/*  0x10 = receicer data available (?)  */
 				odata |= 0x10;
 			}
@@ -504,10 +516,10 @@ DEVICE_ACCESS(pckbc_private)
     switch (relative_addr) {
     case I8042_ACTION:
       if (idata & I8042_ACTION_RESET_KBD) {
-        d->head[0] = d->tail[0] = 0;
+        d->channels[0].head = d->channels[0].tail = 0;
       }
       if (idata & I8042_ACTION_RESET_MOUSE) {
-        d->head[1] = d->tail[1] = 0;
+        d->channels[1].head = d->channels[1].tail = 0;
       }
       break;
     default:
@@ -545,8 +557,8 @@ int dev_pckbc_init(struct machine *machine, struct memory *mem,
 		len = DEV_PCKBC_LENGTH + 0x60;
 	}
 
-	INTERRUPT_CONNECT(keyboard_irqpath, d->irq_keyboard);
-	INTERRUPT_CONNECT(mouse_irqpath, d->irq_mouse);
+	INTERRUPT_CONNECT(keyboard_irqpath, d->channels[0].irq);
+	INTERRUPT_CONNECT(mouse_irqpath, d->channels[1].irq);
 
 	d->type              = type;
 	d->pc_style_flag     = pc_style_flag;

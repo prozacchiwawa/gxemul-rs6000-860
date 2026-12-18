@@ -55,6 +55,10 @@
 #define FDC_TICK_SHIFT   20
 #define	DEV_FDC_LENGTH		6	/*  TODO 8, but collision with wdc  */
 
+#define STATE_CMD_BYTES 0x8000
+#define STATE_CMD_QUEUE 0x4000
+#define STATE_CMD_DMA 0x2000
+#define STATE_CMD_BUSY 0x1000
 #define STATE_EMPTY 0
 #define STATE_VERSION_RES 1
 #define STATE_SPECIFY 0x03
@@ -65,29 +69,12 @@
 #define STATE_VERSION 0x10
 #define STATE_PERPMODE 0x12
 #define STATE_CONFIGURE 0x13
-#define STATE_VERIFY 0x16
 #define STATE_READ_ID 0x0a
 #define STATE_READ_NORMAL_DATA 0x06
-#define STATE_ENH_CHECK 0x18
-
-#define REG_STA 0
-#define REG_DOR 2
-#define REG_TDR 3
-
-#define ST1_BAD_DATA 0x21
-#define ST2_BAD_DATA 0x25
-#define ST2_END_TRACK 0x80
-
-#define STA_INT 0x80
-
-#define DOR_RESET 4
-#define DOR_IGATE 8
-
-#define MFM_144_DRATE 0
 
 struct fdc_data {
     uint8_t	reg[DEV_FDC_LENGTH];
-    int     command;
+    int     state;
     int     command_size;
     int			command_result;
     int			command_bytes[16];
@@ -96,17 +83,10 @@ struct fdc_data {
     int     current_drive;
     int			status_read;
     int     assumed_spt;
-    int     pending_interrupt;
-    int     configuration;
-    int     drive_sel;
-    int     drate;
     bool    asserting_interrupt;
     bool    recent_seek;
     bool    recal_interrupt;
-    bool    motor;
-    bool    dma;
-    bool    busy;
-    bool    drate_fail;
+    bool    dor_reset;
 	struct interrupt	irq;
 };
 
@@ -115,15 +95,15 @@ static void assert_interrupt(struct fdc_data *d)
 {
     if (!d->asserting_interrupt) {
         d->asserting_interrupt = true;
-        // INTERRUPT_ASSERT(d->irq);
-        d->pending_interrupt = 2;
+        d->reg[0] |= 0x80;
+        INTERRUPT_ASSERT(d->irq);
     }
 }
 
 
 static void deassert_interrupt(struct fdc_data *d)
 {
-    if (d->asserting_interrupt && d->pending_interrupt == 0) {
+    if (d->asserting_interrupt) {
         d->asserting_interrupt = false;
         INTERRUPT_DEASSERT(d->irq);
     }
@@ -132,17 +112,16 @@ static void deassert_interrupt(struct fdc_data *d)
 
 static void maybe_interrupt(struct fdc_data *d)
 {
-    fprintf(stderr, "[ fdc: %s interrupt ]\n", (d->reg[REG_DOR] & DOR_IGATE) ? "will" : "wont");
-    d->reg[REG_STA] |= STA_INT;
-    if (d->reg[REG_DOR] & DOR_IGATE) {
+    if (d->reg[2] & 8) {
         assert_interrupt(d);
     }
-} 
+    d->reg[0] |= 0x80;
+}
 
 
 static int st0_state(struct fdc_data *d)
 {
-  return (d->drate_fail ? 0x40 : 0) | (d->recent_seek ? 0x20 : 0) | (d->seek_head ? 4 : 0) | d->current_drive;
+    return (d->recent_seek ? 0x20 : 0) | (d->seek_head ? 4 : 0) | d->current_drive;
 }
 
 
@@ -150,20 +129,26 @@ DEVICE_ACCESS(fdc)
 {
 	struct fdc_data *d = (struct fdc_data *) extra;
 	uint64_t idata = 0, read_addr = 0, read_len = 0, offset = 0;
+	int oldstate = d->state;
 	size_t i;
+  int was_interrupt = 0;
   uint8_t dma_controller_1_status = 0, dma_controller_1_scatter_gather = 0;
   uint32_t dma_channel_2_addr = 0;
   uint16_t dma_channel_2_len = 0;
   unsigned char sector[512];
 
   if (d->asserting_interrupt) {
+    was_interrupt = 1;
     fprintf(stderr, "[ fdc: %s (%x) access while interrupt asserted ]\n", writeflag == MEM_WRITE ? "write" : "read", relative_addr);
   }
 
   deassert_interrupt(d);
+	d->state = 0;
+
 
 	if (writeflag == MEM_WRITE) {
     idata = memory_readmax64(cpu, data, len);
+		d->reg[relative_addr] = (uint8_t)idata;
     fprintf(stderr, "[ fdc: %x <- %x ]\n", relative_addr, (unsigned int)idata);
   }
 
@@ -171,12 +156,9 @@ DEVICE_ACCESS(fdc)
     // TDR
   case 0x03:
     if (writeflag == MEM_READ) {
-      idata = d->reg[REG_TDR];
+      idata = 0x80;
       fprintf(stderr, "[ fdc: read %02x from TDR ]\n", (unsigned int)idata);
       memory_writemax64(cpu, data, len, idata);
-    } else {
-      fprintf(stderr, "[ fdc: write %02x to TDR ]\n", (unsigned int)idata);
-      d->reg[REG_TDR] = idata;
     }
     break;
 
@@ -184,32 +166,34 @@ DEVICE_ACCESS(fdc)
 		if (writeflag == MEM_WRITE) {
 			fprintf(stderr, "[ fdc: Status write %02x ]\n", (int)idata);
 		} else {
-			if (d->command_result) {
+			if (oldstate & STATE_CMD_QUEUE) {
 				idata = 0xd0; /* STATUS_DIR | STATUS_READY | STATUS_BUSY */
 			} else {
-				idata = 0x80 | (d->busy ? 0x10 : (d->command_size ? 0x50 : (d->dma ? 0x20 : 0)));
+				idata = 0x80 | ((oldstate & STATE_CMD_BUSY) ? 0x10 : ((oldstate & STATE_CMD_BYTES) ? 0x40 : 0)) | ((oldstate & STATE_CMD_DMA) ? 0x20 : 0);
 			}
-      d->busy = false;
-      d->dma = false;
-			if (d->status_read != (int)idata || (cpu->pc >= 0xe0000000 && cpu->pc < 0xe1000000)) {
+			d->state = oldstate & ~(STATE_CMD_BUSY | STATE_CMD_DMA);
+			if (d->status_read != (int)idata) {
 				fprintf(stderr, "[ fdc: Status read %02x ]\n", (int)idata);
         d->status_read = idata;
 			}
+			memory_writemax64(cpu, data, len, idata);
+      return 1;
 		}
 		break;
 
 	case 0x05:
 		if (writeflag == MEM_WRITE) {
-			fprintf(stderr, "[ fdc: FIFO write %02x cq %d state %02x ]\n", (int)idata, d->command_size, d->command);
-			if (d->command_size) {
+			fprintf(stderr, "[ fdc: FIFO write %02x cq %d state %04x ]\n", (int)idata, d->command_size, oldstate);
+			if (oldstate & STATE_CMD_BYTES) {
 				d->command_size--;
 				d->command_bytes[d->command_size] = idata;
 				if (!d->command_size) {
+					int command = oldstate & 0xff;
           int low16_dma_addr;
 
-          d->busy = true;
-					fprintf(stderr, "execute command %02x (reg2 %02x)\n", d->command, d->reg[REG_DOR] & 0xff);
-					switch (d->command) {
+					oldstate = (oldstate & ~STATE_CMD_BYTES) | STATE_CMD_BUSY;
+					fprintf(stderr, "execute command %02x (reg2 %02x)\n", oldstate & 0xff, d->reg[2] & 0xff);
+					switch (command) {
 					case STATE_SEEK:
             d->recent_seek = true;
 						d->seek_head = (d->command_bytes[1] >> 1) & 1;
@@ -217,7 +201,7 @@ DEVICE_ACCESS(fdc)
             d->command_bytes[1] = 0x20;
             d->command_bytes[0] = d->seek_track;
             d->command_result = 0;
-            d->busy = false;
+            d->state = STATE_CMD_BUSY;
             maybe_interrupt(d);
 						break;
 
@@ -227,79 +211,69 @@ DEVICE_ACCESS(fdc)
             d->seek_head = 0;
             d->seek_track = 0;
             d->command_result = 0;
-            d->busy = false;
+						d->state = STATE_RECAL;
             maybe_interrupt(d);
 						break;
 
 					case STATE_SPECIFY:
             d->command_result = 0;
+						d->state = STATE_CMD_BUSY;
             if (!(d->command_bytes[1] & 1)) {
-              d->reg[REG_DOR] &= ~DOR_IGATE;
-              d->pending_interrupt = 0;
-              d->asserting_interrupt = 0;
-              d->recal_interrupt = 0;
+              d->reg[2] &= ~8;
             } else {
-              d->reg[REG_DOR] |= DOR_IGATE;
+              d->reg[2] |= 8;
             }
 						break;
 
           case STATE_CHECK_DRIVE_STATUS:
             d->command_result = 1;
             d->command_bytes[1] = 0x28 | (d->command_bytes[1] & 7);
-            d->busy = false;
+            d->state = STATE_CHECK_DRIVE_STATUS | STATE_CMD_QUEUE;
             break;
 
 					case STATE_CONFIGURE:
             d->command_result = 0;
-            d->busy = false;
+            d->state = STATE_EMPTY;
 						break;
 
           case STATE_PERPMODE:
             d->command_result = 0;
-            d->busy = false;
-            // maybe_interrupt(d);
+            d->state = STATE_EMPTY;
+            maybe_interrupt(d);
             break;
 
 					case STATE_READ_ID:
             fprintf(stderr, "[ fdc: read id with spt = %d ]\n", d->assumed_spt);
             d->seek_head = !!(d->command_bytes[0] & 4);
+						d->state = STATE_READ_ID | STATE_CMD_QUEUE;
 						d->command_result = 7;
 						d->command_bytes[6] = st0_state(d);
-            d->command_bytes[5] = d->drate_fail ? ST1_BAD_DATA : 0;
-						d->command_bytes[4] = d->drate_fail ? ST2_BAD_DATA : 0;
-            d->drate_fail = false;
+            d->command_bytes[5] = 0;
+						d->command_bytes[4] = 0;
 						d->command_bytes[3] = d->seek_track;
 						d->command_bytes[2] = d->seek_head;
 						d->command_bytes[1] = 1;
 						d->command_bytes[0] = 2;
-            d->busy = false;
             maybe_interrupt(d);
 						break;
 
-          case STATE_VERIFY:
-					case STATE_READ_NORMAL_DATA: {
+					case STATE_READ_NORMAL_DATA:
             d->recent_seek = true;
-            d->busy = false;
-            d->dma = true;
+						d->state = STATE_READ_NORMAL_DATA | STATE_CMD_QUEUE | STATE_CMD_DMA;
 						d->seek_track = d->command_bytes[6];
 						d->seek_head = d->command_bytes[5];
 						d->read_sector = d->command_bytes[4];
 						d->eot_sector = d->command_bytes[2];
-            d->drate_fail |= d->read_sector > d->assumed_spt;
-						fprintf(stderr, "[ fdc: read C%d H%d S%d->%d spt = %d ]\n", d->seek_track, d->seek_head, d->read_sector, d->eot_sector, d->assumed_spt);
+						fprintf(stderr, "[ fdc: read C%d H%d S%d ]\n", d->seek_track, d->seek_head, d->read_sector);
 						d->command_result = 7;
 						d->command_bytes[6] = st0_state(d);
-						d->command_bytes[5] = d->drate_fail ? ST1_BAD_DATA : 0;
-						d->command_bytes[4] = d->drate_fail ? ST2_BAD_DATA : 0;
-            if (d->eot_sector > d->assumed_spt || d->read_sector > d->assumed_spt) {
-              d->command_bytes[4] |= ST2_END_TRACK;
-            }
-            d->drate_fail = false;
+						d->command_bytes[5] = 0;
+						d->command_bytes[4] = 0;
 						d->command_bytes[3] = d->seek_track;
 						d->command_bytes[2] = d->seek_head;
+						d->command_bytes[1] = d->read_sector;
 						d->command_bytes[0] = 2;
 
-            maybe_interrupt(d);
             // Ask the DMA system where to send the data in memory.
             fprintf(stderr, "[ fdc: setting dma scatter gather 0xff, controller status 4 ]\n");
             dma_controller_1_scatter_gather = 0xff;
@@ -321,7 +295,6 @@ DEVICE_ACCESS(fdc)
               // LBA = (cylinder * number_of_heads + head) * sectors_per_track + sector - 1
               // offset = 512 * ((((d->seek_track * 2) + d->seek_head) * 18) + d->read_sector - 1);
               offset = 512 * ((((d->seek_track * 2) + d->seek_head) * d->assumed_spt) + (d->read_sector - 1));
-              d->read_sector += 1;
 
               while (read_len > 0) {
                 fprintf(stderr, "[ fdc: read diskette from %08x to addr %08" PRIx64" len %08" PRIx64" ]\n", offset, read_addr, read_len);
@@ -339,40 +312,39 @@ DEVICE_ACCESS(fdc)
                 }
                 */
 
-                if (d->command == STATE_READ_NORMAL_DATA) {
-                    cpu->memory_rw(cpu, cpu->mem, read_addr, sector, 512, MEM_WRITE, PHYSICAL | NO_EXCEPTIONS);
-                }
-                
+                cpu->memory_rw(cpu, cpu->mem, read_addr, sector, 512, MEM_WRITE, PHYSICAL | NO_EXCEPTIONS);
                 read_addr += 512;
                 offset += 512;
                 read_len -= 512;
-                d->command_bytes[1] = d->read_sector;
+                d->command_bytes[1] += 1;
               }
             }
-          } break;
+            maybe_interrupt(d);
+            break;
 					}
 				} else {
-          d->busy = true;
+					d->state = oldstate | STATE_CMD_BUSY;
 				}
 			} else {
 				// New command
         fprintf(stderr, "[ fdc: new command %02x ]\n", idata);
 
-        d->command = idata & 0x1f;
-        d->busy = true;
-				switch (d->command) {
+				switch (idata & 0x1f) {
 				case STATE_SPECIFY:
-					fprintf(stderr, "[ fdc: specify ]\n");
+					fprintf(stderr, "[ fdc: specify, NDMA=%d ]\n", d->command_bytes[1] & 1);
 					d->command_size = 2;
+					d->state = STATE_CMD_BYTES | STATE_CMD_BUSY | STATE_SPECIFY;
 					break;
 
         case STATE_CHECK_DRIVE_STATUS:
           fprintf(stderr, "[ fdc: check drive status ]\n");
           d->command_size = 1;
+          d->state = STATE_CMD_BYTES | STATE_CMD_BUSY | STATE_CHECK_DRIVE_STATUS;
           break;
 
 				case STATE_RECAL:
 					fprintf(stderr, "[ fdc: recalibrate ]\n");
+					d->state = STATE_CMD_BYTES | STATE_CMD_BUSY | STATE_RECAL;
 					d->command_size = 1;
 					break;
 
@@ -383,10 +355,12 @@ DEVICE_ACCESS(fdc)
           d->command_bytes[1] = 0x20 | d->current_drive;
           d->command_bytes[0] = d->seek_track;
           d->recent_seek = 0;
+					d->state = STATE_CMD_QUEUE | STATE_CMD_BUSY;
 					break;
 
 				case STATE_SEEK:
 					fprintf(stderr, "[ fdc: seek ]\n");
+					d->state = STATE_CMD_BYTES | STATE_CMD_BUSY | STATE_SEEK;
 					d->command_size = 2;
 					break;
 
@@ -394,55 +368,56 @@ DEVICE_ACCESS(fdc)
 					fprintf(stderr, "[ fdc: version ]\n");
 					d->command_result = 1;
 					d->command_bytes[0] = 0x90;
-          d->busy = false;
-					// maybe_interrupt(d);
+					d->state = STATE_VERSION | STATE_CMD_QUEUE;
+					maybe_interrupt(d);
 					break;
 
 				case STATE_CONFIGURE:
 					fprintf(stderr, "[ fdc: configure ]\n");
 					d->command_size = 3;
+					d->state = STATE_CMD_BYTES | STATE_CMD_BUSY | STATE_CONFIGURE;
 					break;
 
 				case STATE_READ_ID:
 					fprintf(stderr, "[ fdc: read id ]\n");
 					d->command_size = 1;
-          d->drate_fail = d->drate != MFM_144_DRATE;
+					d->state = STATE_CMD_BYTES | STATE_CMD_BUSY | STATE_READ_ID;
 					break;
 
         case STATE_PERPMODE:
           fprintf(stderr, "[ fdc: perpendicular mode ]\n");
           d->command_size = 1;
+          d->state = STATE_CMD_BYTES | STATE_CMD_BUSY | STATE_PERPMODE;
           break;
 
-        case STATE_VERIFY:
 				case STATE_READ_NORMAL_DATA:
 					fprintf(stderr, "[ fdc: read normal data ]\n");
 					d->command_size = 8;
-          d->drate_fail = d->drate != MFM_144_DRATE;
+					d->state = STATE_CMD_BYTES | STATE_CMD_BUSY | STATE_READ_NORMAL_DATA;
 					break;
-
-        case STATE_ENH_CHECK:
-          fprintf(stderr, "[ fdc: enh controller check ]\n");
-					d->command_result = 1;
-					d->command_bytes[0] = 0x80;
-          d->busy = false;
-					// maybe_interrupt(d);
-          break;
-
         default:
           fprintf(stderr, "[ fdc: UNKNOWN COMMAND %02x ]\n", idata & 0x1f);
           break;
 				}
 			}
 		} else {
-			if (d->command_result) {
+			if (oldstate & STATE_CMD_QUEUE) {
 				d->command_result--;
 				idata = d->command_bytes[d->command_result];
-				fprintf(stderr, "[ fdc: command result %02x (rem %02x) from %d ]\n", (int)idata, d->command_result, d->command);
+				memory_writemax64(cpu, data, len, idata);
+				fprintf(stderr, "[ fdc: command result %02x (rem %02x) from %d ]\n", (int)idata, d->command_result, d->state & 0xff);
 				if (!d->command_result) {
-          d->busy = false;
-          d->dma = false;
+          if ((oldstate & 0xff) == STATE_READ_NORMAL_DATA) {
+            d->state = STATE_READ_NORMAL_DATA | STATE_CMD_DMA | STATE_CMD_BUSY;
+          } else if ((oldstate & 0xff) == STATE_SEEK) {
+            d->state = STATE_EMPTY | STATE_CMD_BUSY;
+          } else {
+            d->state = STATE_EMPTY;
+          }
+				} else {
+					d->state = oldstate;
 				}
+        return 1;
 			} else {
 				fprintf(stderr, "[ fdc: FIFO READ ]\n");
 			}
@@ -451,39 +426,44 @@ DEVICE_ACCESS(fdc)
 
 	case 0x02:
 		if (writeflag == MEM_WRITE) {
-      fprintf(stderr, "[ fdc: DOR write %02x (was %02x) ]\n", (int)idata, d->reg[REG_DOR]);
-      d->motor = idata & 0x10;
-      d->drive_sel = idata & 3;
-      auto prev_reg_dor = d->reg[REG_DOR];
-      d->reg[REG_DOR] = (idata & ~DOR_IGATE) | (d->reg[REG_DOR] & DOR_IGATE);
-      if ((d->reg[REG_DOR] & DOR_RESET) && !(prev_reg_dor & DOR_RESET)) {
-        fprintf(stderr, "[ fdc: DOR reset done ]\n");
-        d->busy = false;
-        d->pending_interrupt = 0;
-        deassert_interrupt(d);
-        maybe_interrupt(d);
-      } else if (!(d->reg[REG_DOR] & DOR_RESET)) {
-        d->command_size = 0;
-        d->busy = false;
+      fprintf(stderr, "[ fdc: DOR write %02x ]\n", (int)idata);
+      d->command_size = 0;
+      if (idata & 4) {
+        if (d->dor_reset) {
+          fprintf(stderr, "[ fdc: DOR reset done ]\n");
+          d->state = STATE_EMPTY;
+					maybe_interrupt(d);
+        } else {
+          d->state = oldstate;
+        }
+        d->dor_reset = false;
+      } else {
+        d->dor_reset = true;
+        d->state = STATE_EMPTY;
       }
 		} else {
+			d->state = oldstate;
       fprintf(stderr, "[ fdc: read DOR ]\n");
-      idata = d->reg[REG_DOR];
+      memory_writemax64(cpu, data, len, 0);
 		}
 		break;
 
   case 0x1:
     if (writeflag == MEM_READ) {
-      idata = 0xd8 | ((d->drive_sel & 3) << 5) | (d->drive_sel == 0 ? d->motor : 0);
-      fprintf(stderr, "[ fdc: read from reg STB: %02x ]\n", (unsigned int)idata);
+      uint8_t result = 0xfb;
+      fprintf(stderr, "[ fdc: read from reg STB: %02x ]\n", result);
+      memory_writemax64(cpu, data, len, result);
     }
     break;
 
   case 0:
     if (writeflag == MEM_READ) {
-      idata = d->reg[REG_STA] | STA_INT;
-      d->reg[REG_STA] &= ~STA_INT;
-      fatal("[ fdc: read from reg STA: %02x ]\n", idata);
+      int result = d->reg[0] | 0x80; // (was_interrupt ? 0x80 : 0);
+      d->reg[0] &= 0x7f;
+      d->state = oldstate;
+      fatal("[ fdc: read from reg STA: %02x ]\n", result);
+			memory_writemax64(cpu, data, len, result);
+      return 1;
     }
     break;
 
@@ -492,6 +472,11 @@ DEVICE_ACCESS(fdc)
 			for (i=0; i<len; i++)
 				fatal(" %02x", data[i]);
 			fatal(" ]\n");
+			d->reg[relative_addr] = idata;
+    // } else {
+		// 	fatal("[ fdc: read from reg %i: %02x ]\n",
+    //         (int)relative_addr, d->reg[relative_addr]);
+		// 	memory_writemax64(cpu, data, len, d->reg[relative_addr]);
 		}
 		break;
 	}
@@ -507,32 +492,21 @@ DEVICE_ACCESS(fdc)
 
 DEVICE_ACCESS(fdc_3f7)
 {
-  struct fdc_data *d = (struct fdc_data *) extra;
+    struct fdc_data *d = (struct fdc_data *) extra;
 	uint64_t idata = 0;
 
 	idata = memory_readmax64(cpu, data, len);
 
 	if (writeflag == MEM_WRITE) {
       fprintf(stderr, "[ fdc: write 3f7 %02x ]\n", (int)idata);
-      d->drate = idata & 3;
-      d->configuration = idata;
+      d->assumed_spt = (idata & 3) == 3 ? 36 : 18;
 	} else {
-      idata = 0;
+	    idata = 0;
 	    fprintf(stderr, "[ fdc: read 3f7 -> %02x ]\n", (int)idata);
 	    memory_writemax64(cpu, data, len, idata);
 	}
 
 	return 1;
-}
-
-DEVICE_TICK(fdc) {
-  struct fdc_data *d = (struct fdc_data *) extra;
-
-  if (d->pending_interrupt) {
-    if (!--d->pending_interrupt) {
-      INTERRUPT_ASSERT(d->irq);
-    }
-  }
 }
 
 DEVINIT(fdc)
@@ -542,9 +516,7 @@ DEVINIT(fdc)
 	CHECK_ALLOCATION(d = (struct fdc_data *) malloc(sizeof(struct fdc_data)));
 	memset(d, 0, sizeof(struct fdc_data));
 
-  d->assumed_spt = 18;
-  d->drate = 2;
-  d->reg[REG_TDR] = 0;
+  d->assumed_spt = 36;
 
 	INTERRUPT_CONNECT(devinit->interrupt_path, d->irq);
 
@@ -554,9 +526,6 @@ DEVINIT(fdc)
 	memory_device_register(devinit->machine->memory, devinit->name,
 	    devinit->addr + 7, 1, dev_fdc_3f7_access, d,
 	    DM_DEFAULT, NULL);
-
-  machine_add_tickfunction(devinit->machine, dev_fdc_tick,
-                           d, FDC_TICK_SHIFT);
 
 	return 1;
 }

@@ -337,6 +337,12 @@ DEVICE_ACCESS(pckbc)
 				dev_pckbc_send_command(cpu, d, d->reg[relative_addr], 0);
         break;
 			}
+      if (cpu->machine->machine_type == MACHINE_PREP) {
+        for (int i = 0; i < 2; i++) {
+          d->channels[i].currently_asserted = false;
+          INTERRUPT_DEASSERT(d->channels[i].irq);
+        }
+      }
 		}
 		break;
 	case 1:		/*  control  */

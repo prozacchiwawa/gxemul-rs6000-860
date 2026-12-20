@@ -34,6 +34,7 @@
 
 #include "cpu.h"
 #include "device.h"
+#include "devices.h"
 #include "diskimage.h"
 #include "machine.h"
 #include "memory.h"

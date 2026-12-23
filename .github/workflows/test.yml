@@ -26,7 +26,7 @@ jobs:
 
           # test proper
           git clone --depth 1 https://github.com/prozacchiwawa/gxemul-rs6000-860-test
-          export TEST_REV=4d6fe5dabe61f352bdbed31438c95b03df5ea3fd
+          export TEST_REV=da5013dc33f23688f4e503af78932f853a1c5b1e
           cd gxemul-rs6000-860-test && git fetch --depth 1 origin ${TEST_REV} && git checkout ${TEST_REV}
 
           # gxemul wants to see a selectable stdin.  xterm will provide it.

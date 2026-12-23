@@ -81,4 +81,5 @@ Screenshots
 ===
 
 ![RS/6000 model 860 config screen](https://github.com/prozacchiwawa/gxemul-rs6000-860/blob/main/doc/2023-02-05-rs6000-860-firmware.png?raw=true)
-![RS/6000 model 860 config screen](https://github.com/prozacchiwawa/gxemul-rs6000-860/blob/main/doc/2026-06-22-aix-help-viewer.png?raw=true)
+![RS/6000 model 860 aix screen](https://github.com/prozacchiwawa/gxemul-rs6000-860/blob/main/doc/2026-06-22-aix-help-viewer.png?raw=true)
+![RS/6000 model 850 os2 screen](https://github.com/prozacchiwawa/gxemul-rs6000-860/blob/main/doc/2026-12-22-os2-welcome.png?raw=true)
